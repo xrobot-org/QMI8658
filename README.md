@@ -4,13 +4,13 @@ QST QMI8658 6 轴惯性测量单元（IMU）的 SPI 驱动模块，带 PWM 恒�
 
 ## 1. 模块作用 / Purpose
 
-构造时，QMI8658 将加热 PWM 设为 30 kHz、占空比 0 并使能，软复位芯片，等待 `WHO_AM_I` 读到 `0x05`（失败时每 100 ms 重试），然后按 `Param` 配置加速度计和陀螺仪的量程、输出频率（两者相同）与低通滤波，并使能两者和 INT2 中断。
+构造时，QMI8658 将加热 PWM 设为 30 kHz、占空比 0 并使能，软复位芯片，等待 `WHO_AM_I` 读到 `0x05`（失败时每 100 ms 重试），然后按 `Param` 配置加速度计和陀螺仪的量程、输出频率（两者相同）与低通滤波，使能两者和 INT2 中断，并启动 `REALTIME` 采样线程与 10 ms 温控定时任务。
 
-数据由中断驱动：INT2 中断记录两次中断的间隔并发起一次 14 字节 SPI 连续读（温度、加速度、角速度）；SPI 完成回调中解析数据，减去陀螺仪零偏，经 `rotation` 旋转后发布，并用 PID 根据芯片温度计算加热 PWM 占空比（限制在 0 到 1）。默认 `pid_param` 的 `p`、`i`、`d` 均为 0，占空比保持 0，即加热关闭；`pid_param` 设置后按 `target_temperature` 恒温。
+数据由中断唤醒采样线程读取：INT2 中断通过 32 位二值门控信号量唤醒 `qmi8658_thread`（避免中断信号量积压导致重复采样）；采样线程同步执行一次 14 字节 SPI 连续读（温度、加速度、角速度），解析数据并减去陀螺仪零偏，经 `rotation` 旋转后发布 Topic。独立的 10 ms `LibXR::Timer` 任务根据芯片温度运行 PID 计算加热 PWM 占空比（限制在 0 到 1）。默认 `pid_param` 的 `p`、`i`、`d` 均为 0，占空比保持 0，即加热关闭；`pid_param` 设置后按 `target_temperature` 恒温。
 
-Upon construction, QMI8658 sets the heater PWM to 30 kHz with 0 duty and enables it, soft-resets the chip, waits for `WHO_AM_I` to read `0x05` (retrying every 100 ms), then configures the accelerometer and gyroscope range, the output data rate (the same for both) and the low-pass filters from `Param`, and enables both sensors and the INT2 interrupt.
+Upon construction, QMI8658 sets the heater PWM to 30 kHz with 0 duty and enables it, soft-resets the chip, waits for `WHO_AM_I` to read `0x05` (retrying every 100 ms), then configures the accelerometer and gyroscope range, the output data rate (the same for both) and the low-pass filters from `Param`, enables both sensors and the INT2 interrupt, and starts a `REALTIME` sampling thread together with a 10 ms heater control timer task.
 
-Data acquisition is interrupt driven. The INT2 interrupt records the interval since the previous interrupt and starts a 14-byte SPI burst read (temperature, acceleration, angular rate). The SPI completion callback parses the data, subtracts the gyroscope offset, rotates both vectors by `rotation`, publishes them, and runs the heater PID on the chip temperature to set the PWM duty cycle (clamped to 0 to 1). The default `pid_param` has `p`, `i` and `d` equal to 0, so the duty cycle stays 0 and the heater is off; once `pid_param` is set, the chip temperature is regulated to `target_temperature`.
+Data acquisition runs in the interrupt-woken sampling thread. The INT2 interrupt wakes `qmi8658_thread` through a 32-bit binary-gated semaphore (preventing backlog-driven duplicate reads). The sampling thread performs a synchronous 14-byte SPI burst read (temperature, acceleration, angular rate), parses the sample, subtracts the gyroscope offset, rotates both vectors by `rotation`, and publishes them. An independent 10 ms `LibXR::Timer` task runs the heater PID on the chip temperature to set the PWM duty cycle (clamped to 0 to 1). The default `pid_param` has `p`, `i` and `d` equal to 0, so the duty cycle stays 0 and the heater is off; once `pid_param` is set, the chip temperature is regulated to `target_temperature`.
 
 ## 2. 陀螺仪零偏校准 / Gyroscope Calibration
 
@@ -47,6 +47,7 @@ struct Param
   const char* gyro_topic_name;
   const char* accl_topic_name;
   float target_temperature;
+  size_t task_stack_depth = 512;
 };
 
 QMI8658(LibXR::GPIO& int_pin2, LibXR::GPIO& cs_pin, LibXR::SPI& spi,
@@ -73,6 +74,7 @@ QMI8658(LibXR::GPIO& int_pin2, LibXR::GPIO& cs_pin, LibXR::SPI& spi,
 - `pid_param`：加热 PID 参数 `LibXR::PID<float>::Param`（字段 `k, p, i, d, i_limit, out_limit, cycle`），默认 `k = 1.0`，`p`、`i`、`d`、`i_limit`、`out_limit` 为 0，`cycle = false`。
 - `gyro_topic_name`、`accl_topic_name`：发布的 Topic 名称，默认 `qmi8658_gyro`、`qmi8658_accl`。
 - `target_temperature`：目标芯片温度，单位 °C，默认 45。
+- `task_stack_depth`：采样线程 `qmi8658_thread` 的栈深度，默认 `512`。
 
 Dependencies:
 
@@ -93,6 +95,7 @@ Configuration parameters (`Param`):
 - `pid_param`: heater PID parameters, `LibXR::PID<float>::Param` (fields `k, p, i, d, i_limit, out_limit, cycle`), default `k = 1.0`, `p`, `i`, `d`, `i_limit` and `out_limit` equal to 0, `cycle = false`.
 - `gyro_topic_name`, `accl_topic_name`: names of the published Topics, defaults `qmi8658_gyro`, `qmi8658_accl`.
 - `target_temperature`: target chip temperature in °C, default 45.
+- `task_stack_depth`: stack depth of the `qmi8658_thread` sampling thread, default `512`.
 
 ## 4. Topic
 
@@ -141,14 +144,15 @@ modules:
           gyro_topic_name: "qmi8658_gyro"
           accl_topic_name: "qmi8658_accl"
           target_temperature: 45
+          task_stack_depth: 512
 ```
 
 ## 6. 依赖与硬件 / Dependencies and Hardware
 
-依赖：LibXR。
+依赖：LibXR（需要提供独立线程调度的 RTOS 或宿主系统层，以及 `LibXR::Timer`）。
 
 硬件：一片 QMI8658 IMU，通过 SPI 连接，INT2 引脚接到可触发中断的 GPIO，片选使用一个输出 GPIO；加热电阻由一路 PWM 输出驱动。
 
-Dependencies: LibXR.
+Dependencies: LibXR (requires an RTOS or host system layer providing `LibXR::Thread` scheduling, plus `LibXR::Timer`).
 
 Hardware: one QMI8658 IMU on SPI, with the INT2 pin wired to a GPIO that can raise interrupts, one output GPIO as chip select, and the heater resistor driven by a PWM output.
