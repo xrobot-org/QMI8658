@@ -9,6 +9,8 @@ depends: []
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -17,6 +19,7 @@ depends: []
 
 #include "database.hpp"
 #include "gpio.hpp"
+#include "logger.hpp"
 #include "message.hpp"
 #include "pid.hpp"
 #include "pwm.hpp"
@@ -24,6 +27,7 @@ depends: []
 #include "semaphore.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
+#include "timer.hpp"
 #include "transform.hpp"
 
 #define QMI8658_WHO_AM_I 0x00
@@ -159,12 +163,13 @@ class QMI8658
     const char* gyro_topic_name;         ///< 角速度 Topic 名称 Angular-rate Topic name
     const char* accl_topic_name;         ///< 加速度 Topic 名称 Acceleration Topic name
     float target_temperature;            ///< 目标芯片温度，℃ Target chip temperature, °C
+    size_t task_stack_depth = 512;       ///< 采样线程栈深度 Sampling thread stack depth
   };
 
   /**
-   * @brief 构造 QMI8658：配置加热 PWM，复位并配置芯片，使能 INT2 中断，注册命令。
+   * @brief 构造 QMI8658：配置加热 PWM，复位并配置芯片，启动采样线程与 10 ms 温控定时任务。
    *        Construct QMI8658: configure the heater PWM, reset and configure the chip,
-   *        enable the INT2 interrupt and register the `qmi8658` command.
+   *        and start the sampling thread and 10 ms heater control timer task.
    *
    * @param int_pin2 连接 INT2 引脚的中断 GPIO。
    *                 Interrupt GPIO connected to the INT2 pin.
@@ -198,7 +203,8 @@ class QMI8658
                                               .cycle = false},
                                 .gyro_topic_name = "qmi8658_gyro",
                                 .accl_topic_name = "qmi8658_accl",
-                                .target_temperature = 45})
+                                .target_temperature = 45,
+                                .task_stack_depth = 512})
       : output_freq_(param.output_freq),
         gyro_range_(param.gyro_range),
         accel_range_(param.accl_range),
@@ -211,48 +217,30 @@ class QMI8658
         topic_accl_(
             LibXR::Topic::CreateTopic<decltype(accl_data_)>(param.accl_topic_name)),
         int_(std::addressof(int_pin2)),
-        cs_(std::addressof(cs_pin)),
-        spi_(std::addressof(spi)),
+        spi_dev_(spi.RegisterDevice(&cs_pin, false)),
+        sync_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite,
+                                 std::chrono::milliseconds{kSpiTimeoutMs})),
         pwm_(std::addressof(pwm)),
         pid_heat_(param.pid_param),
-        op_spi_block_(sem_spi_),
         cmd_file_(LibXR::RamFS::CreateFile("qmi8658", CommandFunc, this)),
         gyro_offset_key_(database, "qmi8658_gyro_offset",
                          Eigen::Matrix<float, 3, 1>(0.0f, 0.0f, 0.0f))
   {
-    cs_->Write(true);
+    cs_pin.Write(true);
     int_->DisableInterrupt();
 
-    // INT: 记录 dt 并发起一次 SPI 读
     auto int_cb = LibXR::GPIO::Callback::Create(
         [](bool in_isr, QMI8658* self)
         {
-          auto now = LibXR::Timebase::GetMicroseconds();
-          self->dt_gyro_ = now - self->last_gyro_int_time_;
-          self->last_gyro_int_time_ = now;
-          self->ReadData(in_isr);
+          uint32_t expected = 0U;
+          if (self->data_pending_.compare_exchange_strong(
+                  expected, 1U, std::memory_order_acq_rel, std::memory_order_relaxed))
+          {
+            self->new_data_.PostFromCallback(in_isr);
+          }
         },
         this);
     int_->RegisterCallback(int_cb);
-
-    spi_cb_ = LibXR::SPI::OperationRW::Callback::Create(
-        [](bool in_isr, QMI8658* self, LibXR::ErrorCode err)
-        {
-          self->cs_->Write(true);
-          if (err == LibXR::ErrorCode::OK)
-          {
-            self->ParseData(in_isr);
-
-            float dt_sec = std::max(1e-4f, self->dt_gyro_.ToSecondf());
-            float duty = self->pid_heat_.Calculate(self->target_temperature_,
-                                                   self->temperature_, dt_sec);
-            duty = std::clamp(duty, 0.0f, 1.0f);
-            self->pwm_->SetDutyCycle(duty);
-          }
-          self->reading_.store(false);
-        },
-        this);
-    op_spi_cb_ = LibXR::SPI::OperationRW(spi_cb_);
 
     pwm_->SetConfig({.frequency = 30000});
     pwm_->SetDutyCycle(0.0f);
@@ -262,6 +250,57 @@ class QMI8658
     int_->EnableInterrupt();
 
     ramfs.Add(cmd_file_);
+
+    thread_.Create(this, ThreadFunc, "qmi8658_thread", param.task_stack_depth,
+                   LibXR::Thread::Priority::REALTIME);
+
+    void (*temp_ctrl_fun)(QMI8658*) = [](QMI8658* self)
+    {
+      const float temp = std::bit_cast<float>(
+          self->temperature_bits_.load(std::memory_order_relaxed));
+      float duty = self->pid_heat_.Calculate(self->target_temperature_, temp, 0.01f);
+      duty = std::clamp(duty, 0.0f, 1.0f);
+      self->pwm_->SetDutyCycle(duty);
+    };
+    auto temp_ctrl = LibXR::Timer::CreateTask(temp_ctrl_fun, this, 10);
+    LibXR::Timer::Add(temp_ctrl);
+    LibXR::Timer::Start(temp_ctrl);
+  }
+
+  /**
+   * @brief 采样线程：等待 INT2 数据就绪信号，读取并发布加速度与角速度数据。
+   *        Sampling thread: wait for INT2 data-ready notification, then read and publish
+   *        acceleration and angular-rate data.
+   *
+   * @param self QMI8658 实例。
+   *             QMI8658 instance.
+   */
+  static void ThreadFunc(QMI8658* self)
+  {
+    bool read_failed = false;
+    while (true)
+    {
+      if (self->new_data_.Wait(50) == LibXR::ErrorCode::OK)
+      {
+        self->data_pending_.store(0U, std::memory_order_release);
+        if (self->ReadData())
+        {
+          read_failed = false;
+          self->ParseData();
+          self->topic_accl_.Publish(self->accl_data_);
+          self->topic_gyro_.Publish(self->gyro_data_);
+        }
+        else if (!read_failed)
+        {
+          read_failed = true;
+          XR_LOG_WARN("QMI8658: SPI read failed.");
+        }
+      }
+      else
+      {
+        XR_LOG_WARN("QMI8658: wait timeout.");
+      }
+    }
   }
 
   /**
@@ -275,9 +314,8 @@ class QMI8658
    */
   void WriteSingle(uint8_t reg, uint8_t data)
   {
-    cs_->Write(false);
-    spi_->MemWrite(reg, data, op_spi_block_);
-    cs_->Write(true);
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg & 0x7FU), data};
+    (void)sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx)));
   }
 
   /**
@@ -291,42 +329,33 @@ class QMI8658
    */
   uint8_t ReadSingle(uint8_t reg)
   {
-    uint8_t res = 0;
-    cs_->Write(false);
-    spi_->MemRead(reg, res, op_spi_block_);
-    cs_->Write(true);
-    return res;
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg | 0x80U), 0x00U};
+    uint8_t rx[2] = {};
+    const auto ans =
+        sync_rw_(LibXR::RawData(rx, sizeof(rx)), LibXR::ConstRawData(tx, sizeof(tx)));
+    return (ans == LibXR::ErrorCode::OK) ? rx[1] : 0U;
   }
 
   /**
-   * @brief 发起一次从 TEMP_L 起的 14 字节异步连续读，完成后由 SPI 回调解析并释放片选；
-   *        上一次连续读未完成时直接返回。
-   *        Start an asynchronous 14-byte burst read from TEMP_L; the SPI callback parses
-   *        it and releases the chip select on completion. Returns at once while the
-   *        previous burst read is still in flight.
+   * @brief 从 TEMP_L 起同步连续读取 14 字节原始数据到内部缓冲区。
+   *        Synchronously burst-read 14 raw bytes starting at TEMP_L into the internal
+   *        buffer.
    *
-   * @param in_isr 是否在中断上下文中调用。
-   *               Whether called from interrupt context.
+   * @return 读取成功返回 true，否则返回 false。
+   *         True when the SPI burst read succeeds, false otherwise.
    */
-  void ReadData(bool in_isr = false)
+  bool ReadData()
   {
-    // 上一次连续读尚未完成时丢弃本次中断，片选保持不变
-    // Drop this interrupt while the previous burst read is in flight; the chip select
-    // stays as it is
-    bool idle = false;
-    if (!reading_.compare_exchange_strong(idle, true))
-    {
-      return;
-    }
-    cs_->Write(false);
-    // 连续读：MemRead 自动补读位(0x80)，一次异步传输读 14 字节到结构体
-    auto ans = spi_->MemRead(QMI8658_TEMP_L, rw_buffer_, op_spi_cb_, in_isr);
+    std::memset(tx_buf_, 0, sizeof(tx_buf_));
+    tx_buf_[0] = static_cast<uint8_t>(QMI8658_TEMP_L | 0x80U);
+    const auto ans = sync_rw_(LibXR::RawData(rx_buf_, sizeof(rx_buf_)),
+                              LibXR::ConstRawData(tx_buf_, sizeof(tx_buf_)));
     if (ans != LibXR::ErrorCode::OK)
     {
-      // 传输未启动，不会有回调，在此释放片选
-      cs_->Write(true);
-      reading_.store(false);
+      return false;
     }
+    std::memcpy(&rw_buffer_, rx_buf_ + 1U, QMI8658_READ_LEN);
+    return true;
   }
 
   /**
@@ -424,16 +453,14 @@ class QMI8658
   }
 
   /**
-   * @brief 解析一次连续读的数据，减去陀螺仪零偏，按 rotation 旋转并发布。
-   *        Parse one burst read, subtract the gyroscope offset, rotate by rotation and
-   *        publish.
-   *
-   * @param in_isr 是否在中断上下文中调用。
-   *               Whether called from interrupt context.
+   * @brief 解析一次连续读的数据，减去陀螺仪零偏并按 rotation 旋转。
+   *        Parse one burst read, subtract the gyroscope offset and rotate by rotation.
    */
-  void ParseData(bool in_isr)
+  void ParseData()
   {
-    temperature_ = static_cast<float>(static_cast<uint16_t>(rw_buffer_.temp)) / 256.0f;
+    const float temp =
+        static_cast<float>(static_cast<uint16_t>(rw_buffer_.temp)) / 256.0f;
+    temperature_bits_.store(std::bit_cast<uint32_t>(temp), std::memory_order_relaxed);
 
     Eigen::Vector3f accl_raw(rw_buffer_.accl[0], rw_buffer_.accl[1], rw_buffer_.accl[2]);
     Eigen::Vector3f gyro_raw(rw_buffer_.gyro[0], rw_buffer_.gyro[1], rw_buffer_.gyro[2]);
@@ -453,9 +480,21 @@ class QMI8658
 
     accl_data_ = rotation_ * accl_raw;
     gyro_data_ = rotation_ * gyro;
+  }
 
-    topic_accl_.PublishFromCallback(accl_data_, in_isr);
-    topic_gyro_.PublishFromCallback(gyro_data_, in_isr);
+  /**
+   * @brief 监控回调：纯内存检查采样数据是否包含 NaN 或 Inf。
+   *        Monitor callback: check in memory whether the latest sample contains NaN or
+   *        Inf.
+   */
+  void OnMonitor()
+  {
+    if (!std::isfinite(gyro_data_.x()) || !std::isfinite(gyro_data_.y()) ||
+        !std::isfinite(gyro_data_.z()) || !std::isfinite(accl_data_.x()) ||
+        !std::isfinite(accl_data_.y()) || !std::isfinite(accl_data_.z()))
+    {
+      XR_LOG_WARN("QMI8658: non-finite data detected.");
+    }
   }
 
   /**
@@ -568,13 +607,14 @@ class QMI8658
 
         while (time > 0)
         {
+          const float temp = std::bit_cast<float>(
+              self->temperature_bits_.load(std::memory_order_relaxed));
           LibXR::STDIO::Printf<
               "Accel: x = %+5f, y = %+5f, z = %+5f | Gyro: x "
               "= %+5f, y = %+5f, z = %+5f "
               "| Temp: %+5f\r\n">(self->accl_data_.x(), self->accl_data_.y(),
                                   self->accl_data_.z(), self->gyro_data_.x(),
-                                  self->gyro_data_.y(), self->gyro_data_.z(),
-                                  self->temperature_);
+                                  self->gyro_data_.y(), self->gyro_data_.z(), temp);
           LibXR::Thread::Sleep(delay);
           time -= delay;
         }
@@ -589,7 +629,7 @@ class QMI8658
   }
 
  private:
-  int16_t SwitchByte(int16_t val) { return (val << 8) | (val >> 8); }
+  static constexpr uint32_t kSpiTimeoutMs = 20U;
 
   ODR output_freq_ = ODR::ODR_896_8HZ;
   GyroRange gyro_range_ = GyroRange::DEG_2048DPS;
@@ -602,26 +642,25 @@ class QMI8658
   bool in_cali_ = false;
   uint32_t cali_counter_ = 0;
   Eigen::Matrix<int64_t, 3, 1> gyro_cali_;
-  float temperature_ = 0.0f;
-
-  LibXR::MicrosecondTimestamp last_gyro_int_time_ = 0;
-  LibXR::MicrosecondTimestamp::Duration dt_gyro_ = 0;
+  std::atomic<uint32_t> temperature_bits_{0U};
+  std::atomic<uint32_t> data_pending_{0U};
 
   float target_temperature_ = 25.0f;
 
   RegRawData rw_buffer_{};
-  Eigen::Matrix<float, 3, 1> gyro_data_, accl_data_;
+  uint8_t tx_buf_[QMI8658_READ_LEN + 1U] = {};
+  uint8_t rx_buf_[QMI8658_READ_LEN + 1U] = {};
+  Eigen::Matrix<float, 3, 1> gyro_data_ = Eigen::Matrix<float, 3, 1>::Zero();
+  Eigen::Matrix<float, 3, 1> accl_data_ = Eigen::Matrix<float, 3, 1>::Zero();
   LibXR::Topic topic_gyro_, topic_accl_;
   LibXR::GPIO* int_ = nullptr;
-  LibXR::GPIO* cs_ = nullptr;
-  LibXR::SPI* spi_ = nullptr;
+  LibXR::SPIDevice spi_dev_;
+  LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> sync_rw_;
   LibXR::PWM* pwm_ = nullptr;
   LibXR::PID<float> pid_heat_;
-  LibXR::Semaphore sem_spi_;
-  LibXR::SPI::OperationRW::Callback spi_cb_;
-  LibXR::SPI::OperationRW op_spi_block_, op_spi_cb_;
-  std::atomic<bool> reading_{false};  ///< 异步连续读进行中 Burst read in flight
+  LibXR::Semaphore new_data_;
 
   LibXR::RamFS::File cmd_file_;
   LibXR::Database::Key<Eigen::Matrix<float, 3, 1>> gyro_offset_key_;
+  LibXR::Thread thread_;
 };
